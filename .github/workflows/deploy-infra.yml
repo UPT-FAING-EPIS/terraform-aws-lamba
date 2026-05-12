@@ -1,0 +1,194 @@
+name: Deploy AWS Infrastructure 
+on:
+  workflow_dispatch:
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.8.4
+
+      - name: Terraform Init
+        working-directory: ./infra
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          TF_VAR_role_arn: ${{ secrets.TF_VAR_ROLE_ARN }}
+        run: terraform init
+
+      - name: Terraform Plan (save plan to file)
+        working-directory: ./infra
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          TF_VAR_role_arn: ${{ secrets.TF_VAR_ROLE_ARN }}
+        run: terraform plan -out=tfplan.binary
+
+      - name: Install Graphviz
+        run: sudo apt-get install -y graphviz
+
+      - name: Setup Infracost
+        uses: infracost/actions/setup@v3
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: Generate cost breakdown (table & JSON)
+        working-directory: ./infra
+        run: |
+          infracost breakdown --path=tfplan.binary --format table
+          infracost breakdown --path=tfplan.binary --format json --out-file costos.json
+
+      - name: Show JSON cost report
+        working-directory: ./infra
+        run: cat costos.json
+
+      - name: Install Pandoc and LaTeX (texlive)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc texlive-xetex texlive-fonts-recommended texlive-plain-generic
+
+      - name: Generate PDF cost report
+        working-directory: ./infra
+        run: |
+            echo "# Informe de Costos de Infraestructura - AWS" > costos.md
+            echo "" >> costos.md
+            echo "Este informe detalla los costos mensuales estimados de los recursos desplegados en AWS." >> costos.md
+            echo "" >> costos.md
+            echo "## Recursos con Costo" >> costos.md
+            echo "" >> costos.md
+            echo "| Recurso               | Componente | Precio por Unidad | Unidad |" >> costos.md
+            echo "|:----------------------|:-----------|:------------------|:-------|" >> costos.md
+
+            if jq -e '.projects and (.projects|length > 0)' costos.json > /dev/null; then
+                # Procesar recursos con costComponents directos
+                jq -r '
+                .projects[].breakdown.resources[]? 
+                | select(.costComponents != null)
+                | .name as $rname
+                | .costComponents[]
+                | "| " + ($rname | if length > 20 then .[0:17] + "..." else . end) + " | " + .name + " | $" + .price + " | " + .unit + " |"
+                ' costos.json >> costos.md
+
+                # Procesar recursos con subresources
+                jq -r '
+                .projects[].breakdown.resources[]? 
+                | select(.subresources != null)
+                | .name as $rname
+                | .subresources[]
+                | .name as $subname
+                | .costComponents[]
+                | "| " + ($rname | if length > 20 then .[0:17] + "..." else . end) + " | " + $subname + " - " + .name + " | $" + .price + " | " + .unit + " |"
+                ' costos.json >> costos.md
+            else
+                echo "| *No se encontraron datos de costos* | - | - | - |" >> costos.md
+            fi
+
+            echo "" >> costos.md
+            echo "## Resumen de Costos" >> costos.md
+            echo "" >> costos.md
+            
+            # Mostrar información de recursos detectados
+            detected=$(jq -r '.summary.totalDetectedResources // 0' costos.json)
+            supported=$(jq -r '.summary.totalSupportedResources // 0' costos.json)
+            usage_based=$(jq -r '.summary.totalUsageBasedResources // 0' costos.json)
+            
+            echo "- **Recursos detectados:** $detected" >> costos.md
+            echo "- **Recursos soportados por Infracost:** $supported" >> costos.md
+            echo "- **Recursos basados en uso:** $usage_based" >> costos.md
+            echo "" >> costos.md
+            
+            total=$(jq -r '.totalMonthlyCost // "0.00"' costos.json)
+            echo "**Total mensual estimado:** \$${total} USD/mes" >> costos.md
+            echo "" >> costos.md
+            echo "***Nota:** Los costos mostrados dependen del uso real. Todos los recursos configurados tienen costo 0.00 base, pero generarán costos según el volumen de datos procesados.*" >> costos.md
+            echo "" >> costos.md
+            echo "_Este reporte fue generado automáticamente el día: $(date +%Y-%m-%d)_" >> costos.md
+
+            pandoc costos.md -o costos.pdf
+
+      - name: Upload PDF Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: costos-infraestructura
+          path: ./infra/costos.pdf
+
+      - name: Install tfsec
+        run: |
+          curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+
+      - name: Run tfsec and generate HTML report
+        run: |
+            tfsec ./infra --format json --out ./infra/tfsec-report.json --soft-fail
+
+            echo "<!DOCTYPE html>
+            <html lang='es'>
+            <head> ... </head>
+            <body>
+            <h1>Reporte de Seguridad - tfsec</h1>
+            <p>Generado automáticamente el $(date +%Y-%m-%d)</p>
+            <table>
+                <tr>
+                <th>ID</th>
+                <th>Severidad</th>
+                <th>Descripción</th>
+                <th>Archivo</th>
+                <th>Línea</th>
+                </tr>" > ./infra/tfsec-report.html
+
+            jq -r '.results[] | 
+            "<tr><td>\(.rule_id)</td><td class=\"" + (.severity | ascii_downcase) + "\">\(.severity)</td><td>\(.description)</td><td>\(.location.filename)</td><td>\(.location.start_line)</td></tr>"' ./infra/tfsec-report.json >> ./infra/tfsec-report.html
+
+            echo "</table></body></html>" >> ./infra/tfsec-report.html
+
+      - name: Upload tfsec HTML report
+        uses: actions/upload-artifact@v4
+        with:
+            name: tfsec-html-report
+            path: ./infra/tfsec-report.html
+
+      - name: Terraform Apply
+        working-directory: ./infra
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          TF_VAR_role_arn: ${{ secrets.TF_VAR_ROLE_ARN }}
+        run: terraform apply -auto-approve
+
+      - name: Generate Infrastructure Diagram
+        working-directory: ./infra
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          TF_VAR_role_arn: ${{ secrets.TF_VAR_ROLE_ARN }}
+        run: |
+          echo "Generating infrastructure diagram..."
+          
+          # Generar DOT y crear PNG en un solo paso
+          if terraform graph | grep -v "^/home/runner" > infra.dot && dot -Tpng infra.dot -o infra-diagram.png; then
+            echo "✅ Diagram generated successfully"
+          else
+            echo "⚠️ Using fallback diagram"
+            printf 'digraph G {\n  rankdir="LR";\n  node [shape=box];\n  "Kinesis Stream" -> "Lambda Function";\n  "Lambda Function" -> "DynamoDB Table";\n  "Lambda Function" -> "SNS Topic";\n}' > infra.dot
+            dot -Tpng infra.dot -o infra-diagram.png
+          fi
+          
+          ls -la infra-diagram.png
+      
+      - name: Upload Architecture Diagram
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagrama-infraestructura
+          path: ./infra/infra-diagram.png
+
+      

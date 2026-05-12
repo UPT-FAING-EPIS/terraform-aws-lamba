@@ -1,0 +1,26 @@
+Description: Creando recursos en KDS, DynamoDB
+Parameters: 
+  PNameStream: 
+    Description: Nombre de stream
+    Type: String
+    Default: streamProduct
+Resources:
+    MyStream: 
+        Type: AWS::Kinesis::Stream 
+        Properties: 
+            Name: !Ref PNameStream
+            RetentionPeriodHours: 24 
+            ShardCount: 1
+    myDynamoDBTable: 
+        Type: AWS::DynamoDB::Table
+        Properties: 
+            TableName: product
+            AttributeDefinitions: 
+            - 
+              AttributeName: "id"
+              AttributeType: "S"
+            KeySchema: 
+            - 
+              AttributeName: "id"
+              KeyType: "HASH"
+            BillingMode : PAY_PER_REQUEST
